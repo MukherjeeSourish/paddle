@@ -77,6 +77,7 @@ class DocumentChunk:
     headings: List[str]
     page_numbers: List[int]
     bbox: Optional[Dict[str, float]] = None
+    bboxes: Optional[List[Dict[str, float]]] = None
 
 
 @dataclass
@@ -461,11 +462,57 @@ def chunk_pages(chunk) -> List[int]:
 
 
 def item_bbox(item) -> Optional[Dict[str, float]]:
+    """Union bbox across ALL provs of an item.
+
+    PDF coordinate system: origin bottom-left, y increases upward.
+    So a "top-bigger / bottom-smaller" union is: l=min, r=max, t=max, b=min.
+    """
     provs = getattr(item, "prov", [])
-    if provs and hasattr(provs[0], "bbox"):
-        b = provs[0].bbox
-        return {"l": round(b.l, 4), "t": round(b.t, 4), "r": round(b.r, 4), "b": round(b.b, 4)}
-    return None
+    return union_provs_bbox(provs)
+
+
+def item_bboxes(item) -> List[Dict[str, float]]:
+    """All per-prov bboxes for an item, in document order."""
+    out: List[Dict[str, float]] = []
+    for p in getattr(item, "prov", []) or []:
+        if hasattr(p, "bbox"):
+            b = p.bbox
+            out.append({
+                "l": round(b.l, 4),
+                "t": round(b.t, 4),
+                "r": round(b.r, 4),
+                "b": round(b.b, 4),
+                "page_no": getattr(p, "page_no", None),
+            })
+    return out
+
+
+def union_provs_bbox(provs) -> Optional[Dict[str, float]]:
+    """Union bbox over a list of provs (PDF coords: t > b, l < r)."""
+    boxes = [p.bbox for p in (provs or []) if hasattr(p, "bbox")]
+    if not boxes:
+        return None
+    l = min(b.l for b in boxes)
+    r = max(b.r for b in boxes)
+    t = max(b.t for b in boxes)
+    b_ = min(b.b for b in boxes)
+    return {"l": round(l, 4), "t": round(t, 4), "r": round(r, 4), "b": round(b_, 4)}
+
+
+def chunk_union_bbox(items) -> Optional[Dict[str, float]]:
+    """Union bbox spanning ALL items (and all their provs) in a chunk."""
+    all_provs = []
+    for item in items or []:
+        all_provs.extend(getattr(item, "prov", []) or [])
+    return union_provs_bbox(all_provs)
+
+
+def chunk_bboxes(items) -> List[Dict[str, float]]:
+    """Flat list of per-prov bboxes across every item in a chunk."""
+    out: List[Dict[str, float]] = []
+    for item in items or []:
+        out.extend(item_bboxes(item))
+    return out
 
 
 def item_page(item) -> int:
@@ -526,15 +573,14 @@ def build_chunks(
         headings = list(getattr(chunk.meta, "headings", None) or [])
         pages = chunk_pages(chunk) or [1]
         pages_covered.update(pages)
-        bbox = next(
-            (item_bbox(item) for item in items if item_bbox(item)),
-            None,
-        )
+        bbox = chunk_union_bbox(items)
+        bboxes = chunk_bboxes(items) or None
         chunks.append(DocumentChunk(
             text=text,
             headings=headings,
             page_numbers=pages,
             bbox=bbox,
+            bboxes=bboxes,
         ))
         if source == "vlm":
             n_from_vlm += 1
@@ -813,6 +859,7 @@ def process_document(
                 "headings": c.headings,
                 "page_numbers": c.page_numbers,
                 "bbox": c.bbox,
+                "bboxes": c.bboxes,
             }
             for c in chunks
         ],
